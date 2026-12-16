@@ -48,7 +48,7 @@ jobs:
 
       # npm install (et non npm ci) : pas besoin de package-lock.json
       - name: Installer les dependances
-        run: npm install --no-audit --no-fund --silent
+        run: npm install --no-audit --no-fund
 
       # 4. Python pour Kokoro
       - name: Installer Python
