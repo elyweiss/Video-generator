@@ -48,7 +48,7 @@ jobs:
 
       # npm install (et non npm ci) : pas besoin de package-lock.json
       - name: Installer les dependances
-        run: npm install --no-audit --no-fund
+        run: npm install --no-audit --no-fund --silent
 
       # 4. Python pour Kokoro
       - name: Installer Python
@@ -60,7 +60,14 @@ jobs:
         run: |
           pip install --quiet kokoro soundfile
           sudo apt-get update -qq
-          sudo apt-get install -y -qq espeak-ng ffmpeg rclone
+          sudo apt-get install -y -qq espeak-ng ffmpeg
+
+          # IMPORTANT : ne PAS installer rclone avec apt.
+          # Le paquet d'Ubuntu est compile SANS le support MEGA, et l'envoi
+          # echoue avec : didn't find backend called "mega"
+          # On prend donc la version officielle, qui contient tous les backends.
+          curl -fsSL https://rclone.org/install.sh | sudo bash
+          rclone version | head -n 1
 
       # 5. Copie les images du depot prive vers le dossier public de Remotion
       #    Remotion ne sait lire que ce qui se trouve dans son propre dossier public.
