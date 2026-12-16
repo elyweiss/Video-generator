@@ -35,7 +35,7 @@ jobs:
       - name: Checkout contenu prive
         uses: actions/checkout@v4
         with:
-          repository: elyweiss/Video-Ai
+          repository: VOTRE-COMPTE/depot-prive
           token: ${{ secrets.AI_WORKFLOW_TOKEN }}
           path: content
           persist-credentials: false
@@ -45,10 +45,10 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: 20
-          cache: npm
 
+      # npm install (et non npm ci) : pas besoin de package-lock.json
       - name: Installer les dependances
-        run: npm ci --silent
+        run: npm install --no-audit --no-fund --silent
 
       # 4. Python pour Kokoro
       - name: Installer Python
@@ -78,7 +78,7 @@ jobs:
 
       # 7. Rendu de la video
       - name: Rendre la video
-        run: npx remotion render MaComposition out/video.mp4 --concurrency=4 --log=error
+        run: npx remotion render MaComposition out/video.mp4 --concurrency=$(nproc) --log=error
 
       # 8. Normalise le volume (-14 LUFS, standard YouTube / TikTok)
       - name: Normaliser le son
