@@ -1,1 +1,102 @@
+# .github/workflows/render.yml
+#
+# A placer dans le depot PUBLIC, dans le dossier .github/workflows/
+#
+# Secrets a creer dans le depot public (Settings > Secrets and variables > Actions) :
+#   AI_WORKFLOW_TOKEN  -> jeton fine-grained, lecture seule sur le depot prive
+#   MEGA_EMAIL         -> adresse du compte MEGA
+#   MEGA_PASSWORD      -> mot de passe du compte MEGA
+#
+# A remplacer dans ce fichier :
+#   VOTRE-COMPTE/depot-prive  -> le vrai nom de votre depot prive
+#   MaComposition             -> le nom de votre composition Remotion
+#
+# La video finie part sur MEGA, dans le dossier videos/.
+# Rien ne reste dans l'onglet Actions, rien n'est pousse dans un depot.
 
+name: Rendu video
+
+on:
+  workflow_dispatch:        # bouton "Run workflow" dans l'onglet Actions
+  schedule:
+    - cron: "0 6 * * *"     # tous les jours a 6h UTC (supprimez si inutile)
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+
+    steps:
+      # 1. Recupere le projet Remotion (depot public)
+      - name: Checkout projet
+        uses: actions/checkout@v4
+
+      # 2. Recupere les textes et images (depot prive) dans ./content
+      - name: Checkout contenu prive
+        uses: actions/checkout@v4
+        with:
+          repository: VOTRE-COMPTE/depot-prive
+          token: ${{ secrets.AI_WORKFLOW_TOKEN }}
+          path: content
+          persist-credentials: false
+
+      # 3. Node pour Remotion
+      - name: Installer Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Installer les dependances
+        run: npm ci --silent
+
+      # 4. Python pour Kokoro
+      - name: Installer Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Installer Kokoro, ffmpeg et rclone
+        run: |
+          pip install --quiet kokoro soundfile
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq espeak-ng ffmpeg rclone
+
+      # 5. Voix off scene par scene (sortie silencieuse : rien dans les journaux)
+      - name: Generer la voix off
+        run: python scripts/generate_audio.py content/script.json public/audio > /dev/null 2>&1
+
+      # 6. Rendu de la video
+      - name: Rendre la video
+        run: npx remotion render MaComposition out/video.mp4 --concurrency=4 --log=error
+
+      # 7. Normalise le volume (-14 LUFS, standard YouTube / TikTok)
+      - name: Normaliser le son
+        run: |
+          ffmpeg -loglevel error -i out/video.mp4 \
+                 -af loudnorm=I=-14:TP=-1.5:LRA=11 \
+                 -c:v copy -c:a aac -b:a 192k out/video-final.mp4
+
+      # 8. Envoi sur MEGA
+      #    Les identifiants passent par des variables d'environnement :
+      #    ils n'apparaissent jamais dans la ligne de commande ni dans les journaux.
+      - name: Envoyer la video sur MEGA
+        env:
+          MEGA_EMAIL: ${{ secrets.MEGA_EMAIL }}
+          MEGA_PASSWORD: ${{ secrets.MEGA_PASSWORD }}
+        run: |
+          HORODATAGE=$(date -u +"%Y-%m-%d_%Hh%M")
+          mv out/video-final.mp4 "out/video_${HORODATAGE}.mp4"
+
+          # Configuration rclone en memoire, sans fichier sur le disque
+          export RCLONE_CONFIG_MEGA_TYPE=mega
+          export RCLONE_CONFIG_MEGA_USER="$MEGA_EMAIL"
+          export RCLONE_CONFIG_MEGA_PASS="$(rclone obscure "$MEGA_PASSWORD")"
+
+          rclone copy "out/video_${HORODATAGE}.mp4" mega:videos \
+                 --log-level ERROR --retries 3
+
+      # 9. Efface tout ce qui a ete produit sur la machine publique
+      - name: Nettoyer
+        if: always()
+        run: rm -rf out public/audio content
