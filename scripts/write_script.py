@@ -25,7 +25,17 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-MODELE_DEFAUT = "gemini-4-hydrogen"
+# Cascade de modeles Gemini : on descend la liste jusqu'a ce que l'un reponde.
+# Un modele surcharge (503) ou inconnu (404) fait simplement passer au suivant.
+# Surchargeable avec la variable GEMINI_MODELS (noms separes par des virgules).
+MODELES_DEFAUT = [
+    "gemini-4-hydrogen",     # le plus recent, mais souvent sature
+    "gemini-3.8-flash",
+    "gemini-3.6-flash",
+    "gemini-4-argon",
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+]
 URL = "https://generativelanguage.googleapis.com/v1beta/models/{modele}:generateContent"
 
 VOIX_DEFAUT = {
@@ -136,34 +146,48 @@ def main():
         log(f"ERREUR : video '{video_id}' introuvable. Disponibles : {dispo}")
         return 1
 
-    log(f"video    : {video_id} - {brief['titre']}")
+    log(f"video    : {video_id}")   # pas le titre : les journaux sont publics
 
     cle = os.environ.get("GEMINI_API_KEY", "").strip()
-    modele = os.environ.get("GEMINI_MODEL", MODELE_DEFAUT).strip() or MODELE_DEFAUT
+    perso = [m.strip() for m in os.environ.get("GEMINI_MODELS", "").split(",") if m.strip()]
+    modeles = perso or MODELES_DEFAUT
     scenes = None
 
-    if cle:
-        for essai in (1, 2, 3):
-            try:
-                log(f"Gemini   : {modele} (essai {essai})")
-                scenes = valider(appeler_gemini(brief, cle, modele), brief)
-                log(f"Gemini   : {len(scenes)} scenes ecrites")
-                break
-            except urllib.error.HTTPError as e:
-                detail = e.read().decode("utf-8", "replace")[:200]
-                log(f"Gemini   : HTTP {e.code} - {detail}")
-                if e.code in (429, 500, 503) and essai < 3:
-                    time.sleep(5 * essai)
-                    continue
-                break
-            except Exception as e:
-                log(f"Gemini   : echec ({type(e).__name__}: {e})")
-                if essai < 3:
-                    time.sleep(3)
-                    continue
-                break
-    else:
+    if not cle:
         log("Gemini   : pas de cle GEMINI_API_KEY")
+    else:
+        log(f"Gemini   : {len(modeles)} modeles a essayer")
+        # Deux passages sur la liste. Un modele sature (503) ou plein (429) ne
+        # fait pas perdre de temps : on passe tout de suite au suivant, et on ne
+        # revient sur lui qu'au second passage, apres une pause.
+        for passage in (1, 2):
+            if scenes is not None:
+                break
+            if passage == 2:
+                log("Gemini   : second passage dans 15s")
+                time.sleep(15)
+
+            for rang, modele in enumerate(modeles, 1):
+                etiquette = f"  [{passage}.{rang}] {modele}"
+                try:
+                    scenes = valider(appeler_gemini(brief, cle, modele), brief)
+                    log(f"Gemini   : OK avec {modele} ({len(scenes)} scenes)")
+                    break
+                except urllib.error.HTTPError as e:
+                    corps = e.read().decode("utf-8", "replace")[:120].replace("\n", " ")
+                    raison = {400: "requete refusee", 403: "cle refusee",
+                              404: "modele inconnu", 429: "quota atteint",
+                              500: "erreur serveur", 503: "modele sature"}.get(e.code, "")
+                    log(f"{etiquette} : HTTP {e.code} {raison}")
+                    if e.code == 403:
+                        log(f"            {corps}")
+                        modeles = modeles[:rang]
+                        break
+                except Exception as e:
+                    log(f"{etiquette} : {type(e).__name__}")
+
+        if scenes is None:
+            log(f"Gemini   : aucun des {len(modeles)} modeles n'a repondu")
 
     if scenes is None:
         log("repli    : script construit directement depuis le brief")
