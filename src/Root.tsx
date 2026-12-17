@@ -1,8 +1,7 @@
 // src/Root.tsx
 //
-// La duree de la video n'est pas fixee a la main : elle est lue dans
-// durations.json, produit juste avant par Kokoro. Si le texte change,
-// la video se recale toute seule.
+// La duree de la video n'est pas fixee a la main : elle vient de durations.json,
+// produit par Qwen (duree de chaque voix off) puis complete par Pexels (fonds).
 //
 // Necessite "resolveJsonModule": true dans tsconfig.json.
 
@@ -19,7 +18,7 @@ export const RemotionRoot: React.FC = () => {
       fps={durations.fps}
       width={1080}
       height={1920}
-      defaultProps={{ scenes: durations.scenes }}
+      defaultProps={{ scenes: durations.scenes as never }}
     />
   );
 };
