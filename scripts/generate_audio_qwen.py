@@ -47,6 +47,32 @@ def log(msg: str) -> None:
     print(msg, file=sys.stderr, flush=True)
 
 
+def racines(racine_contenu):
+    """Dossiers ou chercher l'extrait de voix, du plus probable au moins probable.
+
+    script.json peut etre a cote du contenu (content/script.json) ou fabrique
+    ailleurs par Gemini (out/script.json). On ne devine pas : on regarde partout.
+    """
+    return [racine_contenu, Path("content"), Path("public"), Path(".")]
+
+
+def trouver_extrait(ref_audio, racine_contenu):
+    """Renvoie le chemin de l'extrait, ou None. Tolere medias / media."""
+    noms = [ref_audio]
+    if ref_audio.startswith("medias/"):
+        noms.append("media/" + ref_audio[len("medias/"):])
+    elif ref_audio.startswith("media/"):
+        noms.append("medias/" + ref_audio[len("media/"):])
+    noms.append(Path(ref_audio).name)          # dernier recours : le seul nom du fichier
+
+    for racine in racines(racine_contenu):
+        for nom in noms:
+            chemin = racine / nom
+            if chemin.is_file():
+                return chemin
+    return None
+
+
 def main() -> int:
     if len(sys.argv) != 3:
         log("usage: generate_audio_qwen.py <script.json> <dossier_sortie>")
@@ -122,10 +148,13 @@ def main() -> int:
         if not ref_audio:
             log("ERREUR : il manque 'ref_audio' dans le bloc qwen de script.json")
             return 1
-        chemin_ref = racine_contenu / ref_audio
-        if not chemin_ref.exists():
-            log(f"ERREUR : extrait de voix introuvable : {chemin_ref}")
+        chemin_ref = trouver_extrait(ref_audio, racine_contenu)
+        if chemin_ref is None:
+            log(f"ERREUR : extrait de voix introuvable : {ref_audio}")
+            log("         cherche depuis : " + ", ".join(str(r) for r in racines(racine_contenu)))
+            log("         verifiez le nom du dossier : medias (au pluriel) et non media")
             return 1
+        log(f"extrait     : {chemin_ref}")
         ref_text = cfg.get("ref_text")
         t0 = time.time()
         voice_prompt = model.create_voice_clone_prompt(
@@ -171,6 +200,7 @@ def main() -> int:
         scenes.append({
             "index": index,
             "titre": scene.get("titre", f"Scene {index}"),
+            "ecran": scene.get("ecran", ""),   # texte affiche a l'ecran par Remotion
             "audio": nom_fichier,
             "seconds": round(secondes, 3),
             "durationInFrames": images,
