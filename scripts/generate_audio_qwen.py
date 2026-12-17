@@ -155,7 +155,13 @@ def main() -> int:
             log("         verifiez le nom du dossier : medias (au pluriel) et non media")
             return 1
         log(f"extrait     : {chemin_ref}")
-        ref_text = cfg.get("ref_text")
+        ref_text = (cfg.get("ref_text") or "").strip()
+        # Garde-fou : si la ligne n'a pas ete remplie, mieux vaut l'ignorer.
+        # Un ref_text qui ne correspond PAS a l'audio degrade fortement le clone.
+        if ref_text.upper().startswith("REMPLACEZ") or ref_text.lower().startswith("ecrivez ici"):
+            log("ATTENTION : ref_text n'a pas ete rempli, il est ignore.")
+            log("            Le clone marchera, mais en moins fidele.")
+            ref_text = ""
         t0 = time.time()
         voice_prompt = model.create_voice_clone_prompt(
             ref_audio=str(chemin_ref),
