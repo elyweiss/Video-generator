@@ -1,37 +1,55 @@
 #!/usr/bin/env python3
 """
-Genere la voix off scene par scene avec Kokoro.
+Genere la voix off scene par scene avec Qwen3-TTS, sur processeur (sans carte graphique).
 
 Usage :
-    python scripts/generate_audio.py content/script.json public/audio
+    python scripts/generate_audio_qwen.py content/script.json public/audio
 
 Produit dans le dossier de sortie :
     scene_01.wav, scene_02.wav, ...
-    durations.json   <- lu par Remotion pour caler chaque scene sur sa voix
+    durations.json   <- lu par Remotion, exactement comme avec Kokoro
+
+TROIS modes, choisis automatiquement d'apres le nom du modele :
+
+  1. "...VoiceDesign"  -> vous DECRIVEZ la voix avec des mots (champ "instruct")
+                          ex: "homme, la quarantaine, voix grave, posee et
+                              chaleureuse, ton de documentaire, debit lent"
+                          Modele : Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign
+
+  2. "...CustomVoice"  -> voix prefabriquee, choisie dans "speaker"
+                          "instruct" peut affiner le ton.
+                          Les voix disponibles sont listees dans le journal.
+
+  3. "...Base"         -> clonage depuis votre extrait ("ref_audio" + "ref_text")
 
 Ne jamais afficher le texte des scenes : les journaux GitHub sont publics.
 """
 
 import json
 import math
+import os
 import sys
+import time
 from pathlib import Path
 
 import numpy as np
 import soundfile as sf
-from kokoro import KPipeline
+import torch
 
-# --- Reglages -----------------------------------------------------------
 FPS = 30               # doit correspondre au fps de la composition Remotion
-SAMPLE_RATE = 24000    # Kokoro sort en 24 kHz
-SPEED = 0.9            # 0.9 = un peu plus lent, sonne plus naturel
 SILENCE_APRES = 0.35   # respiration ajoutee a la fin de chaque scene (secondes)
-# ------------------------------------------------------------------------
+MODELE_DEFAUT = "Qwen/Qwen3-TTS-12Hz-0.6B-Base"
+LANGUE_DEFAUT = "French"
+
+
+def log(msg: str) -> None:
+    """Journal technique uniquement : jamais le texte des scenes."""
+    print(msg, file=sys.stderr, flush=True)
 
 
 def main() -> int:
     if len(sys.argv) != 3:
-        print("usage: generate_audio.py <script.json> <dossier_sortie>", file=sys.stderr)
+        log("usage: generate_audio_qwen.py <script.json> <dossier_sortie>")
         return 2
 
     script_path = Path(sys.argv[1])
@@ -39,44 +57,132 @@ def main() -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
 
     data = json.loads(script_path.read_text(encoding="utf-8"))
-    lang_code = data.get("lang_code", "f")      # "f" = francais, "a" = anglais US
-    voix = data.get("voice", "ff_siwis")        # voix francaise de Kokoro
+    cfg = data.get("qwen", {})
 
-    pipeline = KPipeline(lang_code=lang_code)
+    nom_modele = cfg.get("model", MODELE_DEFAUT)
+    langue = cfg.get("language", LANGUE_DEFAUT)
+    instruct = cfg.get("instruct") or None
 
+    if "VoiceDesign" in nom_modele:
+        mode = "design"
+    elif "CustomVoice" in nom_modele:
+        mode = "preset"
+    else:
+        mode = "clone"
+
+    racine_contenu = script_path.parent
+    torch.set_num_threads(os.cpu_count() or 2)
+
+    libelle = {"design": "voix decrite par du texte",
+               "preset": "voix prefabriquee",
+               "clone": "clonage de voix"}[mode]
+
+    log(f"modele      : {nom_modele}")
+    log(f"mode        : {libelle}")
+    log(f"langue      : {langue}")
+    log(f"processeur  : {os.cpu_count()} coeurs, float32")
+
+    from qwen_tts import Qwen3TTSModel  # importe ici : le chargement est long
+
+    t0 = time.time()
+    model = Qwen3TTSModel.from_pretrained(
+        nom_modele,
+        device_map="cpu",
+        dtype=torch.float32,          # bfloat16 n'est pas fiable sur processeur
+        attn_implementation="eager",  # pas de FlashAttention sans carte graphique
+    )
+    log(f"modele charge en {time.time() - t0:.0f}s")
+
+    # --- Preparation de la voix -----------------------------------------
+    voice_prompt = None
+    speaker = cfg.get("speaker")
+
+    if mode == "design":
+        if not instruct:
+            log("ERREUR : le mode VoiceDesign exige un champ 'instruct' dans script.json")
+            log("         ex: \"homme, voix grave, posee et chaleureuse, ton documentaire\"")
+            return 1
+        log(f"description : {instruct}")
+
+    elif mode == "preset":
+        dispo = model.get_supported_speakers() or []
+        log(f"voix disponibles : {', '.join(sorted(dispo)) if dispo else '(aucune listee)'}")
+        if not speaker:
+            if not dispo:
+                log("ERREUR : aucune voix disponible pour ce modele")
+                return 1
+            speaker = sorted(dispo)[0]
+            log(f"aucun 'speaker' indique, on prend : {speaker}")
+        log(f"voix choisie : {speaker}")
+        if instruct:
+            log(f"consigne de ton : {instruct}")
+
+    else:  # clone
+        ref_audio = cfg.get("ref_audio")
+        if not ref_audio:
+            log("ERREUR : il manque 'ref_audio' dans le bloc qwen de script.json")
+            return 1
+        chemin_ref = racine_contenu / ref_audio
+        if not chemin_ref.exists():
+            log(f"ERREUR : extrait de voix introuvable : {chemin_ref}")
+            return 1
+        ref_text = cfg.get("ref_text")
+        t0 = time.time()
+        voice_prompt = model.create_voice_clone_prompt(
+            ref_audio=str(chemin_ref),
+            ref_text=ref_text,
+            x_vector_only_mode=not bool(ref_text),
+        )
+        log(f"voix clonee preparee en {time.time() - t0:.0f}s")
+        if not ref_text:
+            log("note : pas de 'ref_text' fourni, la ressemblance sera moins bonne")
+
+    # --- Generation scene par scene --------------------------------------
     scenes = []
+    debut_total = time.time()
+
     for index, scene in enumerate(data["scenes"], start=1):
         nom_fichier = f"scene_{index:02d}.wav"
+        t0 = time.time()
 
-        # Kokoro renvoie l'audio par morceaux : on les recolle
-        morceaux = [
-            audio for _, _, audio in pipeline(scene["text"], voice=voix, speed=SPEED)
-        ]
-        if not morceaux:
-            print(f"scene {index}: aucun audio produit", file=sys.stderr)
+        if mode == "design":
+            wavs, sr = model.generate_voice_design(
+                text=scene["text"], instruct=instruct, language=langue)
+        elif mode == "preset":
+            wavs, sr = model.generate_custom_voice(
+                text=scene["text"], speaker=speaker, language=langue, instruct=instruct)
+        else:
+            wavs, sr = model.generate_voice_clone(
+                text=scene["text"], language=langue, voice_clone_prompt=voice_prompt)
+
+        audio = np.asarray(wavs[0], dtype=np.float32)
+        if audio.size == 0:
+            log(f"scene {index}: aucun audio produit")
             return 1
 
-        audio = np.concatenate(morceaux)
-        silence = np.zeros(int(SAMPLE_RATE * SILENCE_APRES), dtype=audio.dtype)
+        silence = np.zeros(int(sr * SILENCE_APRES), dtype=np.float32)
         audio = np.concatenate([audio, silence])
+        sf.write(out_dir / nom_fichier, audio, sr)
 
-        sf.write(out_dir / nom_fichier, audio, SAMPLE_RATE)
-
-        secondes = len(audio) / SAMPLE_RATE
+        secondes = len(audio) / sr
         images = math.ceil(secondes * FPS)
+        calcul = time.time() - t0
 
         scenes.append({
             "index": index,
             "titre": scene.get("titre", f"Scene {index}"),
+            "ecran": scene.get("ecran", ""),   # texte affiche a l'ecran par Remotion
             "audio": nom_fichier,
             "seconds": round(secondes, 3),
             "durationInFrames": images,
         })
 
-        # Journal volontairement sans le texte de la scene
-        print(f"scene {index:02d} -> {nom_fichier}  {secondes:.2f}s", file=sys.stderr)
+        log(f"scene {index:02d} -> {nom_fichier}  {secondes:.1f}s audio "
+            f"en {calcul:.0f}s de calcul (x{calcul / max(secondes, 0.01):.1f})")
 
     total_images = sum(s["durationInFrames"] for s in scenes)
+    duree_audio = total_images / FPS
+    duree_calcul = time.time() - debut_total
 
     (out_dir / "durations.json").write_text(
         json.dumps({"fps": FPS, "scenes": scenes, "totalFrames": total_images},
@@ -84,7 +190,14 @@ def main() -> int:
         encoding="utf-8",
     )
 
-    print(f"total : {len(scenes)} scenes, {total_images / FPS:.1f}s", file=sys.stderr)
+    log("")
+    log("================ RESULTAT ================")
+    log(f"audio produit   : {duree_audio:.1f}s")
+    log(f"temps de calcul : {duree_calcul / 60:.1f} min")
+    log(f"rapport         : x{duree_calcul / max(duree_audio, 0.01):.1f}")
+    log(f"=> une video d'1 min prendrait environ "
+        f"{duree_calcul / max(duree_audio, 0.01) * 60 / 60:.0f} min de voix")
+    log("==========================================")
     return 0
 
 
