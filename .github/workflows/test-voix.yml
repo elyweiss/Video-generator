@@ -1,116 +1,119 @@
-# .github/workflows/test-voix.yml
+# .github/workflows/render.yml
 #
-# Workflow de TEST, a cote de render.yml. Il ne fait PAS de video.
-# Il genere UNE SEULE scene avec Qwen3-TTS, chronometre, et envoie
-# le fichier audio sur MEGA, dans le dossier tests/.
+# A placer dans le depot PUBLIC, dans le dossier .github/workflows/
 #
-# But : entendre la voix et connaitre la vitesse reelle sur GitHub,
-# AVANT de remplacer Kokoro dans render.yml.
+# Secrets a creer dans le depot public (Settings > Secrets and variables > Actions) :
+#   AI_WORKFLOW_TOKEN  -> jeton fine-grained, lecture seule sur le depot prive
+#   MEGA_EMAIL         -> adresse du compte MEGA
+#   MEGA_PASSWORD      -> mot de passe du compte MEGA
 #
-# Secrets utilises : AI_WORKFLOW_TOKEN, MEGA_EMAIL, MEGA_PASSWORD
-# A remplacer : VOTRE-COMPTE/depot-prive
+# A remplacer dans ce fichier :
+#   elyweiss/Video-AI  -> le vrai nom de votre depot prive
+#   MaComposition             -> le nom de votre composition Remotion
+#
+# La video finie part sur MEGA, dans le dossier videos/.
+# Rien ne reste dans l'onglet Actions, rien n'est pousse dans un depot.
 
-name: Test voix Qwen
+name: Rendu video
 
 on:
-  workflow_dispatch:
-    inputs:
-      scene:
-        description: "Numero de la scene a tester"
-        required: false
-        default: "1"
-      modele:
-        description: "Modele Qwen (laisser VIDE pour utiliser celui de script.json)"
-        required: false
-        default: ""
+  workflow_dispatch:        # bouton "Run workflow" dans l'onglet Actions
+  schedule:
+    - cron: "0 6 * * *"     # tous les jours a 6h UTC (supprimez si inutile)
 
 jobs:
-  test:
+  render:
     runs-on: ubuntu-latest
-    timeout-minutes: 180
+    timeout-minutes: 120
 
     steps:
+      # 1. Recupere le projet Remotion (depot public)
       - name: Checkout projet
         uses: actions/checkout@v4
 
+      # 2. Recupere les textes et images (depot prive) dans ./content
       - name: Checkout contenu prive
         uses: actions/checkout@v4
         with:
-          repository: elyweiss/Video-Ai
+          repository: elyweiss/Video-AI
           token: ${{ secrets.AI_WORKFLOW_TOKEN }}
           path: content
           persist-credentials: false
 
+      # 3. Node pour Remotion
+      - name: Installer Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      # npm install (et non npm ci) : pas besoin de package-lock.json
+      - name: Installer les dependances
+        run: npm install --no-audit --no-fund --silent
+
+      # 4. Python pour Kokoro
       - name: Installer Python
         uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: "3.11"
 
-      # Le modele pese plus d'un Go : on le garde d'un essai a l'autre
-      - name: Cache du modele Qwen
-        uses: actions/cache@v4
-        with:
-          path: ~/.cache/huggingface
-          key: qwen-tts-${{ inputs.modele }}
-
-      - name: Installer Qwen3-TTS
+      - name: Installer Kokoro, ffmpeg et rclone
         run: |
+          pip install --quiet kokoro soundfile
           sudo apt-get update -qq
-          sudo apt-get install -y -qq sox ffmpeg
-          # torch version processeur : bien plus leger que la version carte graphique
-          pip install --quiet torch torchaudio --index-url https://download.pytorch.org/whl/cpu
-          pip install --quiet -U qwen-tts
-          python -c "import torch; print('torch', torch.__version__, '| coeurs:', __import__('os').cpu_count())"
+          sudo apt-get install -y -qq espeak-ng ffmpeg
 
-      # Fabrique un script.json reduit a une seule scene
-      - name: Preparer la scene de test
-        env:
-          SCENE: ${{ inputs.scene }}
-          MODELE: ${{ inputs.modele }}
+          # IMPORTANT : ne PAS installer rclone avec apt.
+          # Le paquet d'Ubuntu est compile SANS le support MEGA, et l'envoi
+          # echoue avec : didn't find backend called "mega"
+          # On prend donc la version officielle, qui contient tous les backends.
+          curl -fsSL https://rclone.org/install.sh | sudo bash
+          rclone version | head -n 1
+
+      # 5. Copie les images du depot prive vers le dossier public de Remotion
+      #    Remotion ne sait lire que ce qui se trouve dans son propre dossier public.
+      #    Dans vos composants : staticFile("medias/mon-image.png")
+      - name: Preparer les medias
         run: |
-          python - <<'PY'
-          import json, os
-          from pathlib import Path
+          mkdir -p public/medias
+          if [ -d content/medias ]; then
+            cp -r content/medias/. public/medias/
+          fi
 
-          data = json.loads(Path("content/script.json").read_text(encoding="utf-8"))
-          n = int(os.environ.get("SCENE", "1"))
-          scene = data["scenes"][n - 1]
+      # 6. Voix off scene par scene (sortie silencieuse : rien dans les journaux)
+      - name: Generer la voix off
+        run: python scripts/generate_audio.py content/script.json public/audio 2>&1 | tail -n 3
 
-          cfg = data.get("qwen", {})
-          # La case "modele" ne remplace celle de script.json que si elle est remplie
-          choisi = os.environ.get("MODELE", "").strip()
-          if choisi:
-              cfg["model"] = choisi
-          cfg.setdefault("model", "Qwen/Qwen3-TTS-12Hz-0.6B-Base")
-          data["qwen"] = cfg
-          data["scenes"] = [scene]
+      # 7. Rendu de la video
+      - name: Rendre la video
+        run: npx remotion render MaComposition out/video.mp4 --concurrency=$(nproc) --log=error
 
-          Path("content/script-test.json").write_text(
-              json.dumps(data, ensure_ascii=False), encoding="utf-8")
-          print(f"scene {n} preparee, modele {cfg['model']}")
-          PY
+      # 8. Normalise le volume (-14 LUFS, standard YouTube / TikTok)
+      - name: Normaliser le son
+        run: |
+          ffmpeg -loglevel error -i out/video.mp4 \
+                 -af loudnorm=I=-14:TP=-1.5:LRA=11 \
+                 -c:v copy -c:a aac -b:a 192k out/video-final.mp4
 
-      - name: Generer la voix (chronometre)
-        run: python scripts/generate_audio_qwen.py content/script-test.json out/test
-
-      - name: Envoyer l'audio sur MEGA
+      # 9. Envoi sur MEGA
+      #    Les identifiants passent par des variables d'environnement :
+      #    ils n'apparaissent jamais dans la ligne de commande ni dans les journaux.
+      - name: Envoyer la video sur MEGA
         env:
           MEGA_EMAIL: ${{ secrets.MEGA_EMAIL }}
           MEGA_PASSWORD: ${{ secrets.MEGA_PASSWORD }}
         run: |
-          curl -fsSL https://rclone.org/install.sh | sudo bash
-
           HORODATAGE=$(date -u +"%Y-%m-%d_%Hh%M")
-          mv out/test/scene_01.wav "out/test/voix_qwen_${HORODATAGE}.wav"
+          mv out/video-final.mp4 "out/video_${HORODATAGE}.mp4"
 
+          # Configuration rclone en memoire, sans fichier sur le disque
           export RCLONE_CONFIG_MEGA_TYPE=mega
           export RCLONE_CONFIG_MEGA_USER="$MEGA_EMAIL"
           export RCLONE_CONFIG_MEGA_PASS="$(rclone obscure "$MEGA_PASSWORD")"
 
-          rclone copy "out/test/voix_qwen_${HORODATAGE}.wav" mega:tests \
+          rclone copy "out/video_${HORODATAGE}.mp4" mega:videos \
                  --log-level ERROR --retries 3
-          echo "Fichier envoye : tests/voix_qwen_${HORODATAGE}.wav"
 
+      # 10. Efface tout ce qui a ete produit sur la machine publique
       - name: Nettoyer
         if: always()
-        run: rm -rf out content
+        run: rm -rf out public/audio public/medias content
