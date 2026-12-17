@@ -36,7 +36,7 @@ jobs:
       - name: Checkout contenu prive
         uses: actions/checkout@v4
         with:
-          repository: VOTRE-COMPTE/depot-prive
+          repository: elyweiss/Video-Ai
           token: ${{ secrets.AI_WORKFLOW_TOKEN }}
           path: content
           persist-credentials: false
