@@ -1,0 +1,159 @@
+# .github/workflows/extraire-voix.yml
+#
+# Outil separe : extrait un extrait de voix d'une video posee sur MEGA,
+# et redepose le resultat sur MEGA, dans le dossier voix/.
+# Ne touche ni au depot prive, ni a la chaine de production des videos.
+#
+# A quoi ca sert : obtenir le ma-voix.wav que Qwen utilisera pour cloner
+# votre voix (modele ...Base, champs ref_audio et ref_text).
+#
+# Secrets utilises : MEGA_EMAIL, MEGA_PASSWORD
+#
+# Mode liste : laissez "fichier" vide. Le workflow affiche vos fichiers MEGA
+# et s'arrete la. Vous copiez alors le chemin exact et vous relancez.
+
+name: Extraire une voix
+
+on:
+  workflow_dispatch:
+    inputs:
+      fichier:
+        description: "Chemin sur MEGA, ex: videos/keurig/keurig_k2_2026-12-17_15h40.mp4 (vide = lister)"
+        required: false
+        default: ""
+      secondes:
+        description: "Duree de l'extrait, en secondes (10 a 30 conseille)"
+        required: false
+        default: "30"
+      depuis_la_fin:
+        description: "Prendre la fin de la video (sinon, le debut)"
+        required: false
+        type: boolean
+        default: true
+      debut:
+        description: "Si vous ne prenez PAS la fin : a partir de quelle seconde"
+        required: false
+        default: "0"
+      nom:
+        description: "Nom du fichier produit, sans extension"
+        required: false
+        default: "ma-voix"
+
+jobs:
+  extraire:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Installer ffmpeg et rclone
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+          # rclone officiel : le paquet Ubuntu est compile SANS le support MEGA
+          curl -fsSL https://rclone.org/install.sh | sudo bash
+
+      - name: Lister les fichiers MEGA
+        if: ${{ inputs.fichier == '' }}
+        env:
+          MEGA_EMAIL: ${{ secrets.MEGA_EMAIL }}
+          MEGA_PASSWORD: ${{ secrets.MEGA_PASSWORD }}
+        run: |
+          export RCLONE_CONFIG_MEGA_TYPE=mega
+          export RCLONE_CONFIG_MEGA_USER="$MEGA_EMAIL"
+          export RCLONE_CONFIG_MEGA_PASS="$(rclone obscure "$MEGA_PASSWORD")"
+
+          echo "### Vos fichiers sur MEGA" >> $GITHUB_STEP_SUMMARY
+          echo '```' >> $GITHUB_STEP_SUMMARY
+          rclone lsf mega: --recursive --files-only --max-depth 4 \
+            --include "*.{mp4,mov,m4v,mkv,webm,mp3,m4a,wav}" \
+            | head -n 200 | tee -a $GITHUB_STEP_SUMMARY
+          echo '```' >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "Copiez une de ces lignes dans le champ \`fichier\` et relancez." >> $GITHUB_STEP_SUMMARY
+
+      - name: Recuperer la video depuis MEGA
+        if: ${{ inputs.fichier != '' }}
+        env:
+          MEGA_EMAIL: ${{ secrets.MEGA_EMAIL }}
+          MEGA_PASSWORD: ${{ secrets.MEGA_PASSWORD }}
+          FICHIER: ${{ inputs.fichier }}
+        run: |
+          mkdir -p travail
+          export RCLONE_CONFIG_MEGA_TYPE=mega
+          export RCLONE_CONFIG_MEGA_USER="$MEGA_EMAIL"
+          export RCLONE_CONFIG_MEGA_PASS="$(rclone obscure "$MEGA_PASSWORD")"
+
+          echo "telechargement de : $FICHIER"
+          rclone copy "mega:${FICHIER}" travail/ --log-level ERROR --retries 3
+
+          SOURCE="travail/$(basename "$FICHIER")"
+          if [ ! -f "$SOURCE" ]; then
+            echo "ERREUR : fichier introuvable sur MEGA."
+            echo "Relancez en laissant le champ 'fichier' vide pour voir la liste."
+            exit 1
+          fi
+          echo "SOURCE=$SOURCE" >> $GITHUB_ENV
+          ffprobe -v error -show_entries format=duration -of csv=p=0 "$SOURCE" \
+            | xargs printf "duree de la source : %.1f s\n"
+
+      - name: Extraire l'extrait de voix
+        if: ${{ inputs.fichier != '' }}
+        env:
+          SECONDES: ${{ inputs.secondes }}
+          DEPUIS_LA_FIN: ${{ inputs.depuis_la_fin }}
+          DEBUT: ${{ inputs.debut }}
+          NOM: ${{ inputs.nom }}
+        run: |
+          SORTIE="travail/${NOM}.wav"
+
+          # 24 kHz, mono, PCM 16 bits : exactement ce qu'attend Qwen.
+          # -sseof doit rester AVANT -i, sinon ffmpeg l'ignore.
+          if [ "$DEPUIS_LA_FIN" = "true" ]; then
+            echo "extrait : les ${SECONDES} dernieres secondes"
+            ffmpeg -v error -y -sseof "-${SECONDES}" -i "$SOURCE" \
+              -vn -ac 1 -ar 24000 -c:a pcm_s16le "$SORTIE"
+          else
+            echo "extrait : ${SECONDES}s a partir de ${DEBUT}s"
+            ffmpeg -v error -y -ss "$DEBUT" -i "$SOURCE" -t "$SECONDES" \
+              -vn -ac 1 -ar 24000 -c:a pcm_s16le "$SORTIE"
+          fi
+
+          echo "SORTIE=$SORTIE" >> $GITHUB_ENV
+
+          # Controle : duree reelle, et niveau sonore. Un extrait trop faible
+          # ou sature donne un clonage mediocre.
+          DUREE=$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$SORTIE")
+          echo "duree obtenue : ${DUREE}s"
+          ffmpeg -v error -i "$SORTIE" -af volumedetect -f null - 2>&1 \
+            | grep -E "mean_volume|max_volume" || true
+
+      - name: Deposer l'extrait sur MEGA
+        if: ${{ inputs.fichier != '' }}
+        env:
+          MEGA_EMAIL: ${{ secrets.MEGA_EMAIL }}
+          MEGA_PASSWORD: ${{ secrets.MEGA_PASSWORD }}
+          NOM: ${{ inputs.nom }}
+        run: |
+          export RCLONE_CONFIG_MEGA_TYPE=mega
+          export RCLONE_CONFIG_MEGA_USER="$MEGA_EMAIL"
+          export RCLONE_CONFIG_MEGA_PASS="$(rclone obscure "$MEGA_PASSWORD")"
+
+          rclone copy "$SORTIE" mega:voix --log-level ERROR --retries 3
+
+          {
+            echo "### Extrait de voix pret"
+            echo ""
+            echo "Sur MEGA : \`voix/${NOM}.wav\`"
+            echo ""
+            echo "Etapes suivantes :"
+            echo "1. Telechargez-le depuis MEGA et ECOUTEZ-le."
+            echo "2. Deposez-le dans le depot prive, dans \`medias/${NOM}.wav\`."
+            echo "3. Dans \`briefs/...json\`, bloc \`qwen\` :"
+            echo "   - \`model\` : un modele **Base** (le mode clonage)"
+            echo "   - \`ref_audio\` : \`medias/${NOM}.wav\`"
+            echo "   - \`ref_text\`  : ce que vous dites dans l'extrait, MOT POUR MOT"
+          } >> $GITHUB_STEP_SUMMARY
+
+      - name: Nettoyer
+        if: always()
+        run: rm -rf travail
