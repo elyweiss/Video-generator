@@ -1,0 +1,271 @@
+# .github/workflows/generate-videos.yml
+#
+# Genere plusieurs videos EN PARALLELE : un job par video (strategy matrix),
+# jamais une boucle. Si une video echoue, les autres continuent (fail-fast: false).
+#
+# Chaine, pour chaque video :
+#   Gemini  -> ecrit les scenes en anglais + les recherches d'images
+#   Qwen    -> voix off anglaise, voix masculine grave decrite par du texte
+#   Pixabay -> un fond par scene (video verticale, sinon photo verticale,
+#              sinon video paysage sur fond flou), calee a la duree de la scene
+#   Remotion-> rendu 1080x1920
+#   FFmpeg  -> musique de fond optionnelle + volume normalise a -14 LUFS
+#   MEGA    -> depot du fichier final
+#
+# Secrets attendus dans le depot public :
+#   AI_WORKFLOW_TOKEN  (lecture du depot prive elyweiss/Video-AI)
+#   MEGA_EMAIL, MEGA_PASSWORD
+#   GEMINI_API_KEY     (optionnel : sans elle, le script vient du brief tel quel)
+#   PIXABAY_API_KEY     (optionnel : sans elle, les fonds sont des degrades)
+
+name: Generer les videos
+
+on:
+  workflow_dispatch:
+    inputs:
+      serie:
+        description: "Serie a produire (nom du fichier dans briefs/)"
+        required: false
+        default: "keurig"
+      videos:
+        description: "Ids a produire, separes par des virgules. Vide = toutes."
+        required: false
+        default: ""
+      garder_artifact:
+        description: "Garder aussi la video dans Actions (visible publiquement)"
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: videos-${{ inputs.serie }}
+  cancel-in-progress: false
+
+jobs:
+  # ---------------------------------------------------------------------
+  # 1. Lit les briefs dans le depot prive et construit la liste des videos
+  # ---------------------------------------------------------------------
+  preparer:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      liste: ${{ steps.construire.outputs.liste }}
+      nombre: ${{ steps.construire.outputs.nombre }}
+    steps:
+      - name: Checkout contenu prive
+        uses: actions/checkout@v4
+        with:
+          repository: elyweiss/Video-AI
+          token: ${{ secrets.AI_WORKFLOW_TOKEN }}
+          path: content
+          persist-credentials: false
+
+      - name: Construire la liste
+        id: construire
+        env:
+          SERIE: ${{ inputs.serie }}
+          VIDEOS: ${{ inputs.videos }}
+        run: |
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+
+          serie = (os.environ.get("SERIE") or "keurig").strip()
+          chemin = Path("content/briefs") / f"{serie}.json"
+          if not chemin.exists():
+              dispo = sorted(p.stem for p in Path("content/briefs").glob("*.json"))
+              raise SystemExit(f"ERREUR : {chemin} introuvable. Series dispo : {dispo}")
+
+          briefs = json.loads(chemin.read_text(encoding="utf-8"))
+          demandes = [x.strip() for x in (os.environ.get("VIDEOS") or "").split(",") if x.strip()]
+
+          liste = [{"id": v["id"], "titre": v["titre"]} for v in briefs["videos"]
+                   if not demandes or v["id"] in demandes]
+          if not liste:
+              raise SystemExit(f"ERREUR : aucun id ne correspond a {demandes}")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write(f"liste={json.dumps(liste)}\n")
+              f.write(f"nombre={len(liste)}\n")
+          print(f"{len(liste)} video(s) : " + ", ".join(v["id"] for v in liste))
+          PY
+
+  # ---------------------------------------------------------------------
+  # 2. Un job par video, tous en parallele
+  # ---------------------------------------------------------------------
+  video:
+    needs: preparer
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    name: ${{ matrix.video.id }}
+    strategy:
+      fail-fast: false          # une video qui echoue n'arrete pas les autres
+      max-parallel: 6
+      matrix:
+        video: ${{ fromJSON(needs.preparer.outputs.liste) }}
+
+    steps:
+      - name: Checkout projet
+        uses: actions/checkout@v4
+
+      - name: Checkout contenu prive
+        uses: actions/checkout@v4
+        with:
+          repository: elyweiss/Video-AI
+          token: ${{ secrets.AI_WORKFLOW_TOKEN }}
+          path: content
+          persist-credentials: false
+
+      - name: Installer Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Installer les dependances Node
+        run: npm install --no-audit --no-fund --silent
+
+      - name: Installer Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Cache du modele Qwen
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/huggingface
+          key: qwen-tts-voicedesign-1.7b
+
+      - name: Installer Qwen, ffmpeg, rclone et la police
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg fontconfig
+          pip install --quiet torch torchaudio --index-url https://download.pytorch.org/whl/cpu
+          pip install --quiet -U qwen-tts
+
+          # rclone officiel : le paquet Ubuntu est compile SANS le support MEGA
+          curl -fsSL https://rclone.org/install.sh | sudo bash
+
+          # Police des titres. Si le telechargement echoue, Remotion se rabat
+          # sur DejaVu Sans et le rendu reste correct.
+          mkdir -p ~/.fonts
+          curl -fsSL -o ~/.fonts/Anton-Regular.ttf \
+            https://github.com/google/fonts/raw/main/ofl/anton/Anton-Regular.ttf || true
+          fc-cache -f >/dev/null 2>&1 || true
+
+      # --- 1. Gemini ecrit les scenes -------------------------------------
+      - name: Ecrire le script (Gemini)
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          SERIE: ${{ inputs.serie }}
+        run: |
+          python scripts/write_script.py \
+            "content/briefs/${SERIE}.json" \
+            "${{ matrix.video.id }}" \
+            out/script.json
+
+      # --- 2. Qwen genere la voix off --------------------------------------
+      - name: Generer la voix (Qwen)
+        env:
+          HF_HUB_DISABLE_PROGRESS_BARS: "1"
+        run: python scripts/generate_audio_qwen.py out/script.json public/audio
+
+      # --- 3. Pixabay fournit les fonds ------------------------------------
+      - name: Recuperer les fonds (Pixabay)
+        env:
+          PIXABAY_API_KEY: ${{ secrets.PIXABAY_API_KEY }}
+        run: |
+          mkdir -p public/medias
+          python scripts/fetch_media.py \
+            out/script.json public/audio/durations.json public/medias
+
+      # --- 4. Rendu Remotion ------------------------------------------------
+      - name: Rendre la video
+        run: |
+          npx remotion render MaComposition "out/${{ matrix.video.id }}.mp4" \
+            --concurrency=$(nproc) --log=error
+
+      # --- 5. Musique de fond optionnelle + volume normalise ----------------
+      - name: Musique et normalisation du son
+        run: |
+          ID="${{ matrix.video.id }}"
+          SOURCE="out/${ID}.mp4"
+          FINAL="out/${ID}-final.mp4"
+
+          # Une piste au hasard dans content/musique/, si le dossier existe
+          MUSIQUE=""
+          if [ -d content/musique ]; then
+            MUSIQUE=$(find content/musique -type f \( -name '*.mp3' -o -name '*.m4a' -o -name '*.wav' \) | shuf -n 1 || true)
+          fi
+
+          if [ -n "$MUSIQUE" ]; then
+            echo "musique : $(basename "$MUSIQUE")"
+            ffmpeg -v error -y -i "$SOURCE" -stream_loop -1 -i "$MUSIQUE" \
+              -filter_complex "[1:a]volume=0.10[m];[0:a][m]amix=inputs=2:duration=first:dropout_transition=0[x];[x]loudnorm=I=-14:TP=-1.5:LRA=11[a]" \
+              -map 0:v -map "[a]" -shortest \
+              -c:v copy -c:a aac -b:a 192k "$FINAL"
+          else
+            echo "musique : aucune (dossier content/musique absent ou vide)"
+            ffmpeg -v error -y -i "$SOURCE" \
+              -af loudnorm=I=-14:TP=-1.5:LRA=11 \
+              -c:v copy -c:a aac -b:a 192k "$FINAL"
+          fi
+
+          ffprobe -v error -show_entries format=duration -of csv=p=0 "$FINAL"
+
+      # --- 6. Depot sur MEGA ------------------------------------------------
+      - name: Envoyer sur MEGA
+        env:
+          MEGA_EMAIL: ${{ secrets.MEGA_EMAIL }}
+          MEGA_PASSWORD: ${{ secrets.MEGA_PASSWORD }}
+          SERIE: ${{ inputs.serie }}
+        run: |
+          ID="${{ matrix.video.id }}"
+          HORODATAGE=$(date -u +"%Y-%m-%d_%Hh%M")
+          NOM="${SERIE}_${ID}_${HORODATAGE}.mp4"
+          mv "out/${ID}-final.mp4" "out/${NOM}"
+
+          export RCLONE_CONFIG_MEGA_TYPE=mega
+          export RCLONE_CONFIG_MEGA_USER="$MEGA_EMAIL"
+          export RCLONE_CONFIG_MEGA_PASS="$(rclone obscure "$MEGA_PASSWORD")"
+
+          rclone copy "out/${NOM}" "mega:videos/${SERIE}" --log-level ERROR --retries 3
+          # Les credits Pixabay partent avec la video
+          if [ -f public/medias/credits.txt ]; then
+            cp public/medias/credits.txt "out/${NOM%.mp4}-credits.txt"
+            rclone copy "out/${NOM%.mp4}-credits.txt" "mega:videos/${SERIE}" --log-level ERROR
+          fi
+          echo "MEGA : videos/${SERIE}/${NOM}"
+
+      # --- 7. Copie dans Actions, seulement si demande ----------------------
+      #     Nom unique par video : sans cela, les jobs paralleles se marchent dessus.
+      #     Attention : sur un depot public, cette copie est telechargeable par
+      #     n'importe quel utilisateur GitHub connecte.
+      - name: Garder une copie dans Actions
+        if: ${{ inputs.garder_artifact }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: video-${{ inputs.serie }}-${{ matrix.video.id }}
+          path: out/*.mp4
+          retention-days: 1
+
+      - name: Nettoyer
+        if: always()
+        run: rm -rf out content public/audio public/medias
+
+  # ---------------------------------------------------------------------
+  # 3. Bilan : qui est passe, qui a echoue
+  # ---------------------------------------------------------------------
+  bilan:
+    needs: [preparer, video]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Resume
+        run: |
+          echo "### Production ${{ inputs.serie }}" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "- videos demandees : ${{ needs.preparer.outputs.nombre }}" >> $GITHUB_STEP_SUMMARY
+          echo "- resultat global  : ${{ needs.video.result }}" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "Les fichiers reussis sont sur MEGA, dans videos/${{ inputs.serie }}." >> $GITHUB_STEP_SUMMARY
+          echo "Une video en echec n'empeche pas les autres (fail-fast desactive)." >> $GITHUB_STEP_SUMMARY
