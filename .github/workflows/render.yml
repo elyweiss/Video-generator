@@ -8,7 +8,7 @@
 #   MEGA_PASSWORD      -> mot de passe du compte MEGA
 #
 # A remplacer dans ce fichier :
-#   VOTRE-COMPTE/depot-prive  -> le vrai nom de votre depot prive
+#   elyweiss/Video-AI  -> le vrai nom de votre depot prive
 #   MaComposition             -> le nom de votre composition Remotion
 #
 # La video finie part sur MEGA, dans le dossier videos/.
@@ -35,7 +35,7 @@ jobs:
       - name: Checkout contenu prive
         uses: actions/checkout@v4
         with:
-          repository: elyweiss/Video-Ai
+          repository: elyweiss/Video-AI
           token: ${{ secrets.AI_WORKFLOW_TOKEN }}
           path: content
           persist-credentials: false
