@@ -1,0 +1,112 @@
+# .github/workflows/test-voix.yml
+#
+# Workflow de TEST, a cote de render.yml. Il ne fait PAS de video.
+# Il genere UNE SEULE scene avec Qwen3-TTS, chronometre, et envoie
+# le fichier audio sur MEGA, dans le dossier tests/.
+#
+# But : entendre la voix et connaitre la vitesse reelle sur GitHub,
+# AVANT de remplacer Kokoro dans render.yml.
+#
+# Secrets utilises : AI_WORKFLOW_TOKEN, MEGA_EMAIL, MEGA_PASSWORD
+# A remplacer : VOTRE-COMPTE/depot-prive
+
+name: Test voix Qwen
+
+on:
+  workflow_dispatch:
+    inputs:
+      scene:
+        description: "Numero de la scene a tester"
+        required: false
+        default: "1"
+      modele:
+        description: "Modele Qwen (Base = clonage, CustomVoice = voix prefabriquee)"
+        required: false
+        default: "Qwen/Qwen3-TTS-12Hz-0.6B-Base"
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+
+    steps:
+      - name: Checkout projet
+        uses: actions/checkout@v4
+
+      - name: Checkout contenu prive
+        uses: actions/checkout@v4
+        with:
+          repository: VOTRE-COMPTE/depot-prive
+          token: ${{ secrets.AI_WORKFLOW_TOKEN }}
+          path: content
+          persist-credentials: false
+
+      - name: Installer Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # Le modele pese plus d'un Go : on le garde d'un essai a l'autre
+      - name: Cache du modele Qwen
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/huggingface
+          key: qwen-tts-${{ inputs.modele }}
+
+      - name: Installer Qwen3-TTS
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq sox ffmpeg
+          # torch version processeur : bien plus leger que la version carte graphique
+          pip install --quiet torch torchaudio --index-url https://download.pytorch.org/whl/cpu
+          pip install --quiet -U qwen-tts
+          python -c "import torch; print('torch', torch.__version__, '| coeurs:', __import__('os').cpu_count())"
+
+      # Fabrique un script.json reduit a une seule scene
+      - name: Preparer la scene de test
+        env:
+          SCENE: ${{ inputs.scene }}
+          MODELE: ${{ inputs.modele }}
+        run: |
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+
+          data = json.loads(Path("content/script.json").read_text(encoding="utf-8"))
+          n = int(os.environ.get("SCENE", "1"))
+          scene = data["scenes"][n - 1]
+
+          cfg = data.get("qwen", {})
+          cfg["model"] = os.environ["MODELE"]
+          data["qwen"] = cfg
+          data["scenes"] = [scene]
+
+          Path("content/script-test.json").write_text(
+              json.dumps(data, ensure_ascii=False), encoding="utf-8")
+          print(f"scene {n} preparee, modele {cfg['model']}")
+          PY
+
+      - name: Generer la voix (chronometre)
+        run: python scripts/generate_audio_qwen.py content/script-test.json out/test
+
+      - name: Envoyer l'audio sur MEGA
+        env:
+          MEGA_EMAIL: ${{ secrets.MEGA_EMAIL }}
+          MEGA_PASSWORD: ${{ secrets.MEGA_PASSWORD }}
+        run: |
+          curl -fsSL https://rclone.org/install.sh | sudo bash
+
+          HORODATAGE=$(date -u +"%Y-%m-%d_%Hh%M")
+          mv out/test/scene_01.wav "out/test/voix_qwen_${HORODATAGE}.wav"
+
+          export RCLONE_CONFIG_MEGA_TYPE=mega
+          export RCLONE_CONFIG_MEGA_USER="$MEGA_EMAIL"
+          export RCLONE_CONFIG_MEGA_PASS="$(rclone obscure "$MEGA_PASSWORD")"
+
+          rclone copy "out/test/voix_qwen_${HORODATAGE}.wav" mega:tests \
+                 --log-level ERROR --retries 3
+          echo "Fichier envoye : tests/voix_qwen_${HORODATAGE}.wav"
+
+      - name: Nettoyer
+        if: always()
+        run: rm -rf out content
