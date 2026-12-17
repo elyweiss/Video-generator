@@ -18,9 +18,9 @@ on:
   workflow_dispatch:
     inputs:
       fichier:
-        description: "Chemin sur MEGA, ex: videos/keurig/keurig_k2_2026-12-17_15h40.mp4 (vide = lister)"
+        description: "Chemin sur MEGA (effacer ce champ = lister vos fichiers)"
         required: false
-        default: ""
+        default: "videos/keurig/Quick Avatar Video_720p.mp4"
       secondes:
         description: "Duree de l'extrait, en secondes (10 a 30 conseille)"
         required: false
