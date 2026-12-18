@@ -28,10 +28,9 @@ def log(m):
     print(m, file=sys.stderr, flush=True)
 
 
-def preparer_video(src, dest, duree, fps, contain=False):
-    """Cale la duree du beat et remplit le cadre 1080x1920.
-    contain=True : l'image entiere est gardee, posee sur un fond flou."""
-    vertical = not contain
+def preparer_video(src, dest, duree, fps):
+    """Recadre en 1080x1920 et cale la duree du beat. Boucle si trop court."""
+    vertical = True
     try:
         sortie = subprocess.run(
             ["ffprobe", "-v", "error", "-select_streams", "v:0",
@@ -105,11 +104,10 @@ def main():
             n += 1
 
             duree = beat["durationInFrames"] / fps
-            contain = beat.get("fit") == "contain"
             if src.suffix.lower() in VIDEOS:
                 nom = f"beat_{n:02d}.mp4"
                 try:
-                    preparer_video(src, dest / nom, duree, fps, contain)
+                    preparer_video(src, dest / nom, duree, fps)
                     beat["media"], beat["mediaType"] = nom, "video"
                 except Exception as e:
                     log(f"  beat {n:02d} : video inutilisable ({type(e).__name__})")
