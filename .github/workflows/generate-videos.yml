@@ -38,6 +38,12 @@ on:
         description: "Ids a produire, separes par des virgules. Vide = toutes."
         required: false
         default: ""
+      source_medias:
+        description: "Ou sont vos images : depot prive, ou MEGA (dossier medias/<id>/)"
+        required: false
+        type: choice
+        options: ["mega", "depot"]
+        default: "mega"
       garder_artifact:
         description: "Garder aussi la video dans Actions (visible publiquement)"
         required: false
@@ -166,7 +172,44 @@ jobs:
           HF_HUB_DISABLE_PROGRESS_BARS: "1"
         run: python scripts/generate_audio_qwen.py out/script.json public/audio
 
-      # --- 3. Vos images et vos videos -------------------------------------
+      # --- 3a. Si vos medias sont sur MEGA, on les descend d'abord ----------
+      - name: Recuperer les medias depuis MEGA
+        if: ${{ inputs.source_medias == 'mega' }}
+        env:
+          MEGA_EMAIL: ${{ secrets.MEGA_EMAIL }}
+          MEGA_PASSWORD: ${{ secrets.MEGA_PASSWORD }}
+        run: |
+          ID="${{ matrix.video.id }}"
+          mkdir -p "content/medias/${ID}"
+
+          export RCLONE_CONFIG_MEGA_TYPE=mega
+          export RCLONE_CONFIG_MEGA_USER="$MEGA_EMAIL"
+          export RCLONE_CONFIG_MEGA_PASS="$(rclone obscure "$MEGA_PASSWORD")"
+
+          # Si le dossier n'existe pas sur MEGA, on continue sans medias.
+          rclone copy "mega:medias/${ID}" "content/medias/${ID}" \
+            --log-level ERROR --retries 3 || echo "medias : rien sur mega:medias/${ID}"
+          ls -1 "content/medias/${ID}" 2>/dev/null | sed "s/^/  /" || true
+
+      # --- 3a-bis. La musique de fond, depuis MEGA --------------------------
+      - name: Recuperer la musique depuis MEGA
+        env:
+          MEGA_EMAIL: ${{ secrets.MEGA_EMAIL }}
+          MEGA_PASSWORD: ${{ secrets.MEGA_PASSWORD }}
+        run: |
+          mkdir -p content/musique
+          export RCLONE_CONFIG_MEGA_TYPE=mega
+          export RCLONE_CONFIG_MEGA_USER="$MEGA_EMAIL"
+          export RCLONE_CONFIG_MEGA_PASS="$(rclone obscure "$MEGA_PASSWORD")"
+
+          # Dossier "music" sur MEGA (music1.mp3, music2.mp3, ...).
+          # Absent ou vide : la video sort sans musique, rien ne casse.
+          rclone copy "mega:music" content/musique \
+            --include "*.{mp3,m4a,wav,MP3,M4A,WAV}" \
+            --log-level ERROR --retries 2 || echo "musique : rien sur mega:music"
+          ls -1 content/musique 2>/dev/null | sed "s/^/  /" || true
+
+      # --- 3b. Vos images et vos videos -------------------------------------
       - name: Habiller avec vos medias
         run: |
           mkdir -p public/medias
@@ -187,7 +230,7 @@ jobs:
           FINAL="out/${ID}-final.mp4"
 
           MUSIQUE=""
-          if [ -d content/musique ]; then
+          if [ -d content/musique ] && [ -n "$(ls -A content/musique 2>/dev/null)" ]; then
             MUSIQUE=$(find content/musique -type f \( -name '*.mp3' -o -name '*.m4a' -o -name '*.wav' \) | shuf -n 1 || true)
           fi
 
@@ -198,7 +241,7 @@ jobs:
               -map 0:v -map "[a]" -shortest \
               -c:v copy -c:a aac -b:a 192k "$FINAL"
           else
-            echo "musique : aucune (dossier content/musique absent ou vide)"
+            echo "musique : aucune trouvee, la video sort sans fond musical"
             ffmpeg -v error -y -i "$SOURCE" \
               -af loudnorm=I=-14:TP=-1.5:LRA=11 \
               -c:v copy -c:a aac -b:a 192k "$FINAL"
