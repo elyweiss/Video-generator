@@ -44,6 +44,10 @@ on:
         type: choice
         options: ["mega", "depot"]
         default: "mega"
+      volume_musique:
+        description: "Volume de la musique (0.12 par defaut, 0 = pas de musique)"
+        required: false
+        default: "0.12"
       garder_artifact:
         description: "Garder aussi la video dans Actions (visible publiquement)"
         required: false
@@ -224,30 +228,30 @@ jobs:
 
       # --- 5. Musique optionnelle + volume normalise ------------------------
       - name: Musique et normalisation du son
+        env:
+          VOL: ${{ inputs.volume_musique }}
         run: |
           ID="${{ matrix.video.id }}"
           SOURCE="out/${ID}.mp4"
           FINAL="out/${ID}-final.mp4"
+          VOL="${VOL:-0.12}"
 
           MUSIQUE=""
           if [ -d content/musique ] && [ -n "$(ls -A content/musique 2>/dev/null)" ]; then
-            MUSIQUE=$(find content/musique -type f \( -name '*.mp3' -o -name '*.m4a' -o -name '*.wav' \) | shuf -n 1 || true)
+            MUSIQUE=$(find content/musique -type f \( -iname '*.mp3' -o -iname '*.m4a' -o -iname '*.wav' \) | shuf -n 1 || true)
           fi
 
-          if [ -n "$MUSIQUE" ]; then
-            echo "musique : $(basename "$MUSIQUE")"
-            ffmpeg -v error -y -i "$SOURCE" -stream_loop -1 -i "$MUSIQUE" \
-              -filter_complex "[1:a]volume=0.10[m];[0:a][m]amix=inputs=2:duration=first:dropout_transition=0[x];[x]loudnorm=I=-14:TP=-1.5:LRA=11[a]" \
-              -map 0:v -map "[a]" -shortest \
-              -c:v copy -c:a aac -b:a 192k "$FINAL"
+          if [ -n "$MUSIQUE" ] && [ "$VOL" != "0" ]; then
+            echo "musique : $(basename "$MUSIQUE") a $VOL, avec ducking"
+            # sidechaincompress : la musique s'efface des que la voix parle.
+            # asplit : la voix sert deux fois, comme declencheur et dans le melange.
+            # normalize=0 : amix ne doit pas rabaisser les deux pistes de moitie.
+            ffmpeg -v error -y -i "$SOURCE" -stream_loop -1 -i "$MUSIQUE" -filter_complex "[0:a]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,asplit=2[vo1][vo2];[1:a]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,volume=${VOL}[mu];[mu][vo1]sidechaincompress=threshold=0.015:ratio=14:attack=5:release=350[duck];[vo2][duck]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[mix];[mix]loudnorm=I=-14:TP=-1.5:LRA=11[a]" -map 0:v -map "[a]" -shortest -c:v copy -c:a aac -b:a 192k "$FINAL"
           else
-            echo "musique : aucune trouvee, la video sort sans fond musical"
-            ffmpeg -v error -y -i "$SOURCE" \
-              -af loudnorm=I=-14:TP=-1.5:LRA=11 \
-              -c:v copy -c:a aac -b:a 192k "$FINAL"
+            echo "musique : aucune, la video sort avec la voix seule"
+            ffmpeg -v error -y -i "$SOURCE" -af loudnorm=I=-14:TP=-1.5:LRA=11 -c:v copy -c:a aac -b:a 192k "$FINAL"
           fi
-          ffprobe -v error -show_entries format=duration -of csv=p=0 "$FINAL" \
-            | xargs printf "duree finale : %.1f s\n"
+          ffprobe -v error -show_entries format=duration -of csv=p=0 "$FINAL" | xargs printf "duree finale : %.1f s\n"
 
       # --- 6. MEGA ----------------------------------------------------------
       - name: Envoyer sur MEGA
