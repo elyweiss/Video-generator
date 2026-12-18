@@ -1,0 +1,150 @@
+# .github/workflows/generer-images.yml
+#
+# Workflow SEPARE : fabrique les images manquantes avec une IA generative,
+# puis les depose sur MEGA dans medias/<id>/.
+# Ne fait aucune video. A lancer une fois, puis seulement quand vous changez
+# un prompt. Les images deja presentes sur MEGA ne sont pas regenerees.
+#
+# IA : FLUX.1 schnell (licence Apache 2.0, usage commercial libre)
+#      servi gratuitement par Cloudflare Workers AI.
+#
+# Secrets :
+#   CF_ACCOUNT_ID, CF_API_TOKEN   Cloudflare (gratuit, sans carte bancaire)
+#   MEGA_EMAIL, MEGA_PASSWORD
+#   AI_WORKFLOW_TOKEN             lecture du depot prive
+#   POLLINATIONS_TOKEN            optionnel, repli si pas de Cloudflare
+#
+# Les prompts sont dans le depot prive : prompts/<serie>.json
+
+name: Generer les images
+
+on:
+  workflow_dispatch:
+    inputs:
+      serie:
+        description: "Serie (nom du fichier dans prompts/)"
+        required: false
+        default: "keurig"
+      videos:
+        description: "Ids a traiter, separes par des virgules. Vide = toutes."
+        required: false
+        default: ""
+      refaire:
+        description: "Regenerer meme les images deja presentes sur MEGA"
+        required: false
+        type: boolean
+        default: false
+
+jobs:
+  preparer:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      liste: ${{ steps.c.outputs.liste }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: elyweiss/Video-AI
+          token: ${{ secrets.AI_WORKFLOW_TOKEN }}
+          path: content
+          persist-credentials: false
+      - id: c
+        env:
+          SERIE: ${{ inputs.serie }}
+          VIDEOS: ${{ inputs.videos }}
+        run: |
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          serie = (os.environ.get("SERIE") or "keurig").strip()
+          chemin = Path("content/prompts") / f"{serie}.json"
+          if not chemin.exists():
+              dispo = sorted(p.stem for p in Path("content/prompts").glob("*.json"))
+              raise SystemExit(f"ERREUR : {chemin} introuvable. Dispo : {dispo}")
+          d = json.loads(chemin.read_text(encoding="utf-8"))
+          demandes = [x.strip() for x in (os.environ.get("VIDEOS") or "").split(",") if x.strip()]
+          liste = [{"id": k} for k in d["videos"] if not demandes or k in demandes]
+          if not liste:
+              raise SystemExit(f"ERREUR : aucun id ne correspond a {demandes}")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write(f"liste={json.dumps(liste)}\n")
+          total = sum(len(d["videos"][v["id"]]) for v in liste)
+          print(f"{len(liste)} video(s), {total} image(s) a produire au maximum")
+          PY
+
+  images:
+    needs: preparer
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    name: ${{ matrix.video.id }}
+    strategy:
+      fail-fast: false
+      max-parallel: 3          # on menage le quota gratuit de l'API
+      matrix:
+        video: ${{ fromJSON(needs.preparer.outputs.liste) }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/checkout@v4
+        with:
+          repository: elyweiss/Video-AI
+          token: ${{ secrets.AI_WORKFLOW_TOKEN }}
+          path: content
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Installer ffmpeg et rclone
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+          curl -fsSL https://rclone.org/install.sh | sudo bash
+
+      # On redescend ce qui existe deja : inutile de le repayer en quota.
+      - name: Recuperer les images deja faites
+        if: ${{ !inputs.refaire }}
+        env:
+          MEGA_EMAIL: ${{ secrets.MEGA_EMAIL }}
+          MEGA_PASSWORD: ${{ secrets.MEGA_PASSWORD }}
+        run: |
+          ID="${{ matrix.video.id }}"
+          mkdir -p "out/images/${ID}"
+          export RCLONE_CONFIG_MEGA_TYPE=mega
+          export RCLONE_CONFIG_MEGA_USER="$MEGA_EMAIL"
+          export RCLONE_CONFIG_MEGA_PASS="$(rclone obscure "$MEGA_PASSWORD")"
+          rclone copy "mega:medias/${ID}" "out/images/${ID}" \
+            --log-level ERROR --retries 2 || echo "rien encore sur MEGA"
+          ls -1 "out/images/${ID}" 2>/dev/null | wc -l | xargs echo "deja presentes :"
+
+      - name: Generer les images
+        env:
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          POLLINATIONS_TOKEN: ${{ secrets.POLLINATIONS_TOKEN }}
+          SERIE: ${{ inputs.serie }}
+        run: |
+          ID="${{ matrix.video.id }}"
+          mkdir -p "out/images/${ID}"
+          python scripts/generate_images.py \
+            "content/prompts/${SERIE}.json" "$ID" "out/images/${ID}"
+
+      - name: Deposer sur MEGA
+        env:
+          MEGA_EMAIL: ${{ secrets.MEGA_EMAIL }}
+          MEGA_PASSWORD: ${{ secrets.MEGA_PASSWORD }}
+        run: |
+          ID="${{ matrix.video.id }}"
+          export RCLONE_CONFIG_MEGA_TYPE=mega
+          export RCLONE_CONFIG_MEGA_USER="$MEGA_EMAIL"
+          export RCLONE_CONFIG_MEGA_PASS="$(rclone obscure "$MEGA_PASSWORD")"
+          rclone copy "out/images/${ID}" "mega:medias/${ID}" \
+            --log-level ERROR --retries 3
+          echo "### ${ID}" >> $GITHUB_STEP_SUMMARY
+          ls -1 "out/images/${ID}" | sed 's/^/- /' >> $GITHUB_STEP_SUMMARY
+
+      - name: Nettoyer
+        if: always()
+        run: rm -rf out content
