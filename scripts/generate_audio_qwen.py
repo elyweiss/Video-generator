@@ -47,11 +47,23 @@ def log(msg: str) -> None:
     print(msg, file=sys.stderr, flush=True)
 
 
+def poids_beat(b):
+    """Un beat riche merite plus de temps a l'ecran qu'une simple phrase."""
+    k = b.get("kind", "statement")
+    if k == "compare":
+        return 1.5
+    if k == "list":
+        return 1.3 + 0.12 * max(0, len(b.get("items") or []) - 2)
+    if k == "number":
+        return 1.2
+    return 1.0
+
+
 def racines(racine_contenu):
     """Dossiers ou chercher l'extrait de voix, du plus probable au moins probable.
 
     script.json peut etre a cote du contenu (content/script.json) ou fabrique
-    ailleurs par Gemini (out/script.json). On ne devine pas : on regarde partout.
+    produit ailleurs (out/script.json). On ne devine pas : on regarde partout.
     """
     return [racine_contenu, Path("content"), Path("public"), Path(".")]
 
@@ -203,17 +215,31 @@ def main() -> int:
         images = math.ceil(secondes * FPS)
         calcul = time.time() - t0
 
+        # Repartition de la scene entre ses beats : chaque beat recoit une part
+        # egale du temps de parole, et le dernier absorbe l'arrondi.
+        beats_src = scene.get("beats") or [{"kind": "statement", "text": ""}]
+        w = [poids_beat(b) for b in beats_src]
+        total_w = sum(w) or 1.0
+        beats, utilise = [], 0
+        for j, b in enumerate(beats_src):
+            d = (images - utilise if j == len(beats_src) - 1
+                 else max(int(images * w[j] / total_w), 1))
+            utilise += d
+            beat = dict(b)
+            beat["durationInFrames"] = max(d, 1)
+            beats.append(beat)
+
         scenes.append({
             "index": index,
             "titre": scene.get("titre", f"Scene {index}"),
-            "ecran": scene.get("ecran", ""),   # texte affiche a l'ecran par Remotion
             "audio": nom_fichier,
             "seconds": round(secondes, 3),
             "durationInFrames": images,
+            "beats": beats,
         })
 
-        log(f"scene {index:02d} -> {nom_fichier}  {secondes:.1f}s audio "
-            f"en {calcul:.0f}s de calcul (x{calcul / max(secondes, 0.01):.1f})")
+        log(f"scene {index:02d} -> {nom_fichier}  {secondes:.1f}s audio, "
+            f"{len(beats)} beat(s), calcul {calcul:.0f}s (x{calcul / max(secondes, 0.01):.1f})")
 
     total_images = sum(s["durationInFrames"] for s in scenes)
     duree_audio = total_images / FPS
