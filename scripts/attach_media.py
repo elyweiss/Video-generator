@@ -78,7 +78,10 @@ def main():
 
     dossier = src_racine / vid
     if not dossier.is_dir():
-        log(f"medias   : pas de dossier {dossier}, fonds graphiques pour toute la video")
+        log(f"medias   : dossier {dossier} absent.")
+        log(f"           -> verifiez 'source des medias' dans Run workflow (mega ?)")
+        log(f"           -> et que medias/{vid}/ existe bien sur MEGA")
+        log(f"           fonds graphiques pour toute la video")
         return 0
 
     fichiers = sorted(p for p in dossier.iterdir()
