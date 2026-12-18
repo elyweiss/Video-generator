@@ -1,202 +1,124 @@
-// src/Video.tsx
-//
-// Format vertical 1080x1920 (TikTok, Reels, Shorts).
-// Chaque scene dure exactement le temps de sa voix off.
-//
-// Fond : la video ou la photo rapportee de Pexels, recadree plein cadre.
-// Si une scene n'a pas de fond, un degrade prend le relais.
+// src/Video.tsx — assemblage : scenes, beats, voix off, barre d'avancement.
+// Format vertical 1080x1920, 30 images par seconde.
 
+import React from "react";
 import {
   AbsoluteFill,
   Audio,
-  Img,
-  OffthreadVideo,
   Series,
   interpolate,
-  spring,
   staticFile,
   useCurrentFrame,
-  useVideoConfig,
 } from "remotion";
+import { COULEURS, POLICE, SAFE } from "./theme";
+import { Beat, ContenuBeat, Fond } from "./Beats";
 
-type Scene = {
+export type Scene = {
   index: number;
   titre: string;
   audio: string;
   seconds: number;
-  ecran?: string;
   durationInFrames: number;
-  media?: string;
-  mediaType?: "video" | "photo";
+  beats: Beat[];
 };
 
-const POLICE = 'Anton, "Archivo Black", "DejaVu Sans", Impact, sans-serif';
-const ACCENT = "#ffc107";
-const FOND = "#0b0d10";
-
-/** Degrade de secours, different a chaque scene, quand Pexels n'a rien donne. */
-const Degrade: React.FC<{ index: number }> = ({ index }) => {
-  const teintes = [
-    ["#2f4661", "#10141c"],
-    ["#5a2f2f", "#1b0f0f"],
-    ["#1f4a3f", "#0c1915"],
-    ["#43305a", "#160f1d"],
-    ["#5c4a22", "#1c160a"],
-  ];
-  const [a, b] = teintes[index % teintes.length];
-  return (
-    <AbsoluteFill
-      style={{ background: `radial-gradient(circle at 50% 35%, ${a} 0%, ${b} 70%)` }}
-    />
-  );
-};
-
-/** Fond plein cadre : video Pexels, photo avec lent zoom, ou degrade. */
-const Fond: React.FC<{ scene: Scene }> = ({ scene }) => {
+/** Barre segmentee en haut : une case par scene, comme une story. */
+const Avancement: React.FC<{ scenes: Scene[]; total: number }> = ({ scenes, total }) => {
   const frame = useCurrentFrame();
-
-  if (!scene.media) return <Degrade index={scene.index} />;
-
-  if (scene.mediaType === "video") {
-    return (
-      <AbsoluteFill>
-        <OffthreadVideo
-          src={staticFile(`medias/${scene.media}`)}
-          muted
-          style={{ width: "100%", height: "100%", objectFit: "cover" }}
-        />
-      </AbsoluteFill>
-    );
-  }
-
-  // Photo : leger zoom avant, pour que l'image ne soit jamais figee
-  const zoom = interpolate(frame, [0, scene.durationInFrames], [1.04, 1.16], {
-    extrapolateRight: "clamp",
+  let debut = 0;
+  const bornes = scenes.map((s) => {
+    const b = { debut, fin: debut + s.durationInFrames };
+    debut = b.fin;
+    return b;
   });
   return (
-    <AbsoluteFill style={{ overflow: "hidden" }}>
-      <Img
-        src={staticFile(`medias/${scene.media}`)}
-        style={{
-          width: "100%",
-          height: "100%",
-          objectFit: "cover",
-          transform: `scale(${zoom})`,
-        }}
-      />
+    <AbsoluteFill style={{ padding: "74px 60px", pointerEvents: "none" }}>
+      <div style={{ display: "flex", gap: 10, height: 7 }}>
+        {bornes.map((b, i) => {
+          const p = interpolate(frame, [b.debut, b.fin], [0, 1], {
+            extrapolateLeft: "clamp",
+            extrapolateRight: "clamp",
+          });
+          return (
+            <div
+              key={i}
+              style={{ flex: 1, background: "rgba(246,241,231,.2)", borderRadius: 4 }}
+            >
+              <div
+                style={{
+                  width: `${p * 100}%`,
+                  height: "100%",
+                  background: COULEURS.encre,
+                  borderRadius: 4,
+                }}
+              />
+            </div>
+          );
+        })}
+      </div>
     </AbsoluteFill>
   );
 };
 
-const Diapo: React.FC<{ scene: Scene; total: number }> = ({ scene, total }) => {
+/** Titre de la scene, discret, sous la barre. */
+const TitreScene: React.FC<{ titre: string }> = ({ titre }) => {
   const frame = useCurrentFrame();
-  const { fps } = useVideoConfig();
-  const fin = scene.durationInFrames;
-
-  const entree = spring({ frame, fps, config: { damping: 200, mass: 0.6 } });
-  const sortie = interpolate(frame, [fin - 7, fin], [1, 0], {
-    extrapolateLeft: "clamp",
-    extrapolateRight: "clamp",
-  });
-  const opacite = entree * sortie;
-  const y = interpolate(entree, [0, 1], [50, 0]);
-
+  const o = interpolate(frame, [0, 10, 26], [0, 1, 1], { extrapolateRight: "clamp" });
   return (
-    <AbsoluteFill style={{ backgroundColor: FOND }}>
-      <Fond scene={scene} />
-
-      {/* Voile sombre : le texte doit rester lisible sur n'importe quelle image */}
-      <AbsoluteFill
+    <AbsoluteFill style={{ padding: "116px 60px", pointerEvents: "none" }}>
+      <div
         style={{
-          background:
-            "linear-gradient(180deg, rgba(0,0,0,.55) 0%, rgba(0,0,0,.15) 38%," +
-            " rgba(0,0,0,.55) 72%, rgba(0,0,0,.88) 100%)",
-        }}
-      />
-
-      <Audio src={staticFile(`audio/${scene.audio}`)} />
-
-      {/* Texte a l'ecran, dans le tiers bas */}
-      <AbsoluteFill
-        style={{
-          justifyContent: "flex-end",
-          alignItems: "center",
-          padding: "0 90px 320px",
+          opacity: o * 0.55,
+          color: COULEURS.encre,
+          fontFamily: POLICE,
+          fontSize: 26,
+          letterSpacing: 6,
+          textTransform: "uppercase",
         }}
       >
-        {scene.titre ? (
-          <div
-            style={{
-              opacity: opacite * 0.85,
-              transform: `translateY(${y}px)`,
-              color: ACCENT,
-              fontFamily: POLICE,
-              fontSize: 34,
-              letterSpacing: 8,
-              textTransform: "uppercase",
-              marginBottom: 26,
-            }}
-          >
-            {scene.titre}
-          </div>
-        ) : null}
-
-        <div
-          style={{
-            opacity: opacite,
-            transform: `translateY(${y}px)`,
-            color: "#ffffff",
-            fontFamily: POLICE,
-            fontSize: 104,
-            lineHeight: 1.04,
-            textAlign: "center",
-            textTransform: "uppercase",
-            textShadow: "0 8px 34px rgba(0,0,0,.85)",
-            WebkitTextStroke: "2px rgba(0,0,0,.35)",
-          }}
-        >
-          {scene.ecran ?? ""}
-        </div>
-      </AbsoluteFill>
-
-      {/* Barre d'avancement de la scene, en bas */}
-      <AbsoluteFill style={{ justifyContent: "flex-end" }}>
-        <div style={{ height: 10, background: "rgba(255,255,255,.14)" }}>
-          <div
-            style={{
-              height: "100%",
-              width: `${(frame / Math.max(fin, 1)) * 100}%`,
-              background: ACCENT,
-            }}
-          />
-        </div>
-      </AbsoluteFill>
-
-      {/* Compteur discret */}
-      <AbsoluteFill style={{ alignItems: "flex-end", padding: "70px 60px" }}>
-        <div
-          style={{
-            color: "rgba(255,255,255,.55)",
-            fontFamily: POLICE,
-            fontSize: 30,
-            letterSpacing: 3,
-          }}
-        >
-          {scene.index}/{total}
-        </div>
-      </AbsoluteFill>
+        {titre}
+      </div>
     </AbsoluteFill>
   );
 };
 
-export const MaComposition: React.FC<{ scenes: Scene[] }> = ({ scenes }) => (
-  <AbsoluteFill style={{ backgroundColor: FOND }}>
+const Scene: React.FC<{ scene: Scene; depart: number }> = ({ scene, depart }) => (
+  <AbsoluteFill>
+    {/* La voix off de la scene, posee une seule fois pour toute la scene */}
+    <Audio src={staticFile(`audio/${scene.audio}`)} />
+
     <Series>
-      {scenes.map((scene) => (
-        <Series.Sequence key={scene.index} durationInFrames={scene.durationInFrames}>
-          <Diapo scene={scene} total={scenes.length} />
+      {scene.beats.map((beat, i) => (
+        <Series.Sequence key={i} durationInFrames={beat.durationInFrames}>
+          <AbsoluteFill style={{ backgroundColor: COULEURS.fond }}>
+            <Fond beat={beat} index={depart + i} />
+            <ContenuBeat beat={beat} />
+          </AbsoluteFill>
         </Series.Sequence>
       ))}
     </Series>
+
+    <TitreScene titre={scene.titre} />
   </AbsoluteFill>
 );
+
+export const MaComposition: React.FC<{ scenes: Scene[] }> = ({ scenes }) => {
+  const total = scenes.reduce((s, x) => s + x.durationInFrames, 0);
+  let compteur = 0;
+  return (
+    <AbsoluteFill style={{ backgroundColor: COULEURS.fond }}>
+      <Series>
+        {scenes.map((scene) => {
+          const depart = compteur;
+          compteur += scene.beats.length;
+          return (
+            <Series.Sequence key={scene.index} durationInFrames={scene.durationInFrames}>
+              <Scene scene={scene} depart={depart} />
+            </Series.Sequence>
+          );
+        })}
+      </Series>
+      <Avancement scenes={scenes} total={total} />
+    </AbsoluteFill>
+  );
+};
