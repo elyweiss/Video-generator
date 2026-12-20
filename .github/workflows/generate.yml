@@ -46,7 +46,7 @@ jobs:
         with:
           repository: ${{ env.PRIVATE_REPO }}
           ref: ${{ env.PRIVATE_REF }}
-          token: ${{ secrets.GETVIDEO_API_KEY}}
+          token: ${{ secrets.GETVIDEO_API_KEY }}
           persist-credentials: false
       - uses: ./.github/actions/setup
       - id: plan
@@ -83,7 +83,7 @@ jobs:
         with:
           repository: ${{ env.PRIVATE_REPO }}
           ref: ${{ env.PRIVATE_REF }}
-          token: ${{ secrets.GETVIDEO_TOKEN }}
+          token: ${{ secrets.GETVIDEO_API_KEY }}
           persist-credentials: false
       - uses: ./.github/actions/setup
         with:
@@ -114,7 +114,7 @@ jobs:
         with:
           repository: ${{ env.PRIVATE_REPO }}
           ref: ${{ env.PRIVATE_REF }}
-          token: ${{ secrets.GETVIDEO_TOKEN }}
+          token: ${{ secrets.GETVIDEO_API_KEY }}
           persist-credentials: false
       - uses: ./.github/actions/setup
         with:
